@@ -1,4 +1,6 @@
 // আপনার সেবা (apnarsheba) — বাংলাদেশের সেবা ও কেনাবেচার প্ল্যাটফর্ম
+// v6 (2026-12-18): resilient startup — listen first, DB init retries in
+// background; homepage/healthz serve even if Postgres is down. ?v=7.
 // v5 (2026-12-18): প্রশ্নোত্তর (Q&A) — ask/answer/report, admin team
 // answers + hide/delete, asker secret code; logo cache-bust ?v=6.
 // v4 (2026-12-18): rebrand পুরাতন বাজার -> আপনার সেবা; service types
@@ -174,31 +176,52 @@ function clientIp(req) {
 
 // ---------- storage adapter ----------
 let pgPool = null;
+let storageReady = false;   // true once tables exist (or JSON fallback ready)
+let storageError = null;    // last DB init error message (for /healthz)
 async function initStorage() {
   if (ADMIN_PASSWORD && ADMIN_PASSWORD.length < 6) {
     console.warn('WARNING: ADMIN_PASSWORD is shorter than 6 characters — admin mode is disabled.');
   }
   if (!ADMIN_PASSWORD) console.warn('WARNING: ADMIN_PASSWORD is not set — admin mode is disabled.');
-  if (DATABASE_URL) {
-    const { Pool } = require('pg');
-    pgPool = new Pool({
-      connectionString: DATABASE_URL,
-      ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
-      max: 5, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000
-    });
-    pgPool.on('error', err => console.error('Postgres pool error:', err.message));
-    await pgPool.query(`CREATE TABLE IF NOT EXISTS listings (
-      id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    await pgPool.query('CREATE INDEX IF NOT EXISTS listings_created_idx ON listings (created_at DESC)');
-    await pgPool.query(`CREATE TABLE IF NOT EXISTS questions (
-      id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    await pgPool.query('CREATE INDEX IF NOT EXISTS questions_created_idx ON questions (created_at DESC)');
-    console.log('Storage: Postgres (DATABASE_URL)');
-  } else {
+  if (!DATABASE_URL) {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
     if (!fs.existsSync(DATA_FILE)) fs.writeFileSync(DATA_FILE, '[]');
     if (!fs.existsSync(QA_FILE)) fs.writeFileSync(QA_FILE, '[]');
+    storageReady = true;
     console.log('Storage: local file data/listings.json (testing only — use DATABASE_URL on a real host)');
+    return;
+  }
+  // Postgres: retry forever with backoff. The HTTP server is already
+  // listening, so a DB outage must never take the whole site down (502).
+  const { Pool } = require('pg');
+  let delay = 2000;
+  for (;;) {
+    const pool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
+      max: 5, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000,
+      query_timeout: 15000, statement_timeout: 15000
+    });
+    pool.on('error', err => console.error('Postgres pool error:', err.message));
+    try {
+      await pool.query(`CREATE TABLE IF NOT EXISTS listings (
+        id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+      await pool.query('CREATE INDEX IF NOT EXISTS listings_created_idx ON listings (created_at DESC)');
+      await pool.query(`CREATE TABLE IF NOT EXISTS questions (
+        id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+      await pool.query('CREATE INDEX IF NOT EXISTS questions_created_idx ON questions (created_at DESC)');
+      pgPool = pool;
+      storageReady = true;
+      storageError = null;
+      console.log('Storage: Postgres (DATABASE_URL)');
+      return;
+    } catch (err) {
+      storageError = err.message;
+      console.error(`Storage init failed (retry in ${delay / 1000}s):`, err.message);
+      await pool.end().catch(() => {});
+      await new Promise(r => setTimeout(r, delay));
+      delay = Math.min(delay * 2, 60000);
+    }
   }
 }
 
@@ -717,13 +740,13 @@ const EMBEDDED_ASSETS = {
     'IOCmrOCmvuCmuOCmviDgpq3gpr7gpqHgprzgpr4g4oCUIOCmq+CnjeCmsOCmv+CmpOCnhyDgpqzgpr/gppzgp43gpp7gpr7gpqrg' +
     'pqgg4Kam4Ka/4KaoIOCmkyDgppbgp4HgpoHgppzgp4HgpqjgpaQiPgo8bWV0YSBuYW1lPSJ0d2l0dGVyOmltYWdlIiBjb250ZW50' +
     'PSJodHRwczovL3B1cmF0b25iYXphcmJkLm9ucmVuZGVyLmNvbS9pbWcvaGVyby5qcGciPgo8bGluayByZWw9Imljb24iIHR5cGU9' +
-    'ImltYWdlL3BuZyIgaHJlZj0iL2ltZy9sb2dvLnBuZz92PTYiPgo8bGluayByZWw9Im1hbmlmZXN0IiBocmVmPSIvbWFuaWZlc3Qu' +
+    'ImltYWdlL3BuZyIgaHJlZj0iL2ltZy9sb2dvLnBuZz92PTciPgo8bGluayByZWw9Im1hbmlmZXN0IiBocmVmPSIvbWFuaWZlc3Qu' +
     'd2VibWFuaWZlc3QiPgo8bWV0YSBuYW1lPSJtb2JpbGUtd2ViLWFwcC1jYXBhYmxlIiBjb250ZW50PSJ5ZXMiPgo8bWV0YSBuYW1l' +
     'PSJhcHBsZS1tb2JpbGUtd2ViLWFwcC1jYXBhYmxlIiBjb250ZW50PSJ5ZXMiPgo8bWV0YSBuYW1lPSJhcHBsZS1tb2JpbGUtd2Vi' +
     'LWFwcC1zdGF0dXMtYmFyLXN0eWxlIiBjb250ZW50PSJkZWZhdWx0Ij4KPG1ldGEgbmFtZT0iYXBwbGUtbW9iaWxlLXdlYi1hcHAt' +
     'dGl0bGUiIGNvbnRlbnQ9IuCmhuCmquCmqOCmvuCmsCDgprjgp4fgpqzgpr4iPgo8bGluayByZWw9ImFwcGxlLXRvdWNoLWljb24i' +
-    'IGhyZWY9Ii9pbWcvbG9nby5wbmc/dj02Ij4KPGxpbmsgcmVsPSJwcmVsb2FkIiBhcz0iaW1hZ2UiIGhyZWY9Ii9pbWcvaGVyby5q' +
-    'cGciPgo8bGluayByZWw9InN0eWxlc2hlZXQiIGhyZWY9Ii9zdHlsZS5jc3M/dj02Ij4KPHNjcmlwdCB0eXBlPSJhcHBsaWNhdGlv' +
+    'IGhyZWY9Ii9pbWcvbG9nby5wbmc/dj03Ij4KPGxpbmsgcmVsPSJwcmVsb2FkIiBhcz0iaW1hZ2UiIGhyZWY9Ii9pbWcvaGVyby5q' +
+    'cGciPgo8bGluayByZWw9InN0eWxlc2hlZXQiIGhyZWY9Ii9zdHlsZS5jc3M/dj03Ij4KPHNjcmlwdCB0eXBlPSJhcHBsaWNhdGlv' +
     'bi9sZCtqc29uIj4KeyJAY29udGV4dCI6Imh0dHBzOi8vc2NoZW1hLm9yZyIsIkB0eXBlIjoiV2ViU2l0ZSIsIm5hbWUiOiLgpobg' +
     'pqrgpqjgpr7gprAg4Ka44KeH4Kas4Ka+IiwiYWx0ZXJuYXRlTmFtZSI6IkFwbmFyIFNoZWJhIiwidXJsIjoiaHR0cHM6Ly9wdXJh' +
     'dG9uYmF6YXJiZC5vbnJlbmRlci5jb20vIiwiaW5MYW5ndWFnZSI6ImJuLUJEIiwiZGVzY3JpcHRpb24iOiLgpqzgpr7gpoLgprLg' +
@@ -735,7 +758,7 @@ const EMBEDDED_ASSETS = {
     'fX0KPC9zY3JpcHQ+CjwvaGVhZD4KPGJvZHk+CjxhIGNsYXNzPSJza2lwLWxpbmsiIGhyZWY9IiNhZHMiPuCmsuCmv+CmuOCnjeCm' +
     'n+Cmv+CmguCmr+CmvOCnhyDgpq/gpr7gpqg8L2E+Cgo8aGVhZGVyIGNsYXNzPSJ0b3BiYXIiPgogIDxhIGNsYXNzPSJicmFuZCIg' +
     'aHJlZj0iLyIgYXJpYS1sYWJlbD0i4KaG4Kaq4Kao4Ka+4KawIOCmuOCnh+CmrOCmviDigJQg4Ka54KeL4KauIj4KICAgIDxpbWcg' +
-    'c3JjPSIvaW1nL2xvZ28ucG5nP3Y9NiIgYWx0PSLgpobgpqrgpqjgpr7gprAg4Ka44KeH4Kas4Ka+IOCmsuCni+Cml+CniyIgd2lk' +
+    'c3JjPSIvaW1nL2xvZ28ucG5nP3Y9NyIgYWx0PSLgpobgpqrgpqjgpr7gprAg4Ka44KeH4Kas4Ka+IOCmsuCni+Cml+CniyIgd2lk' +
     'dGg9IjQ0IiBoZWlnaHQ9IjQ0Ij4KICAgIDxzcGFuIGNsYXNzPSJicmFuZC10ZXh0Ij7gpobgpqrgpqjgpr7gprAg4Ka44KeH4Kas' +
     '4Ka+PHNtYWxsPuCmrOCmvuCmguCmsuCmvuCmpuCnh+CmtuCnh+CmsCDgprjgpqwg4Ka44KeH4Kas4Ka+IOCmj+CmlSDgppzgpr7g' +
     'pq/gprzgppfgpr7gpq/gprw8L3NtYWxsPjwvc3Bhbj4KICA8L2E+CiAgPGRpdiBjbGFzcz0idG9wYmFyLWFjdGlvbnMiPgogICAg' +
@@ -984,7 +1007,7 @@ const EMBEDDED_ASSETS = {
     '4Ka+IOCmsuCmvuCml+Cnhz88L3N1bW1hcnk+PHA+4Kao4Ka+LCDgpprgpr7gppXgprDgpr/gprAg4Kas4Ka/4Kac4KeN4Kae4Ka+' +
     '4Kaq4Kao4KaTIOCmq+CnjeCmsOCmv+ClpCDgpqTgpqzgp4cg4Kaa4Ka+4KaV4Kaw4Ka/4Kaq4KeN4Kaw4Ka+4Kaw4KeN4Kal4KeA' +
     '4KawIOCmleCmvuCmm+CnhyDgppXgppbgpqjgp4sg4Kaf4Ka+4KaV4Ka+IOCmmuCmvuCmh+CmrOCnh+CmqCDgpqjgpr7gpaQ8L3A+' +
-    'PC9kZXRhaWxzPgo8L3NlY3Rpb24+Cgo8Zm9vdGVyPgogIDxpbWcgc3JjPSIvaW1nL2xvZ28ucG5nP3Y9NiIgYWx0PSIiIHdpZHRo' +
+    'PC9kZXRhaWxzPgo8L3NlY3Rpb24+Cgo8Zm9vdGVyPgogIDxpbWcgc3JjPSIvaW1nL2xvZ28ucG5nP3Y9NyIgYWx0PSIiIHdpZHRo' +
     'PSI1NCIgaGVpZ2h0PSI1NCIgY2xhc3M9ImZvb3Rlci1sb2dvIj4KICA8cCBjbGFzcz0iZm9vdGVyLW5hbWUiPuCmhuCmquCmqOCm' +
     'vuCmsCDgprjgp4fgpqzgpr48L3A+CiAgPHA+4Kas4Ka+4KaC4Kay4Ka+4Kam4KeH4Ka24KeH4KawIOCmuOCmrCDgprjgp4fgpqzg' +
     'pr4g4KaP4KaVIOCmnOCmvuCmr+CmvOCml+CmvuCmr+CmvOClpDxicj7gpq7gpr7gprDgp43gppXgp4fgpp8gwrcg4Kaa4Ka+4KaV' +
@@ -1129,7 +1152,7 @@ const EMBEDDED_ASSETS = {
     'ICAgIDxidXR0b24gY2xhc3M9Im1vZGFsLWNsb3NlIiB0eXBlPSJidXR0b24iIGRhdGEtY2xvc2UgYXJpYS1sYWJlbD0i4Kas4Kao' +
     '4KeN4KanIOCmleCmsOCngeCmqCI+4pyVPC9idXR0b24+CiAgICA8ZGl2IGlkPSJxdWVzdGlvbkJvZHkiPjwvZGl2PgogIDwvZGl2' +
     'Pgo8L2Rpdj4KCjxkaXYgaWQ9InRvYXN0IiBjbGFzcz0idG9hc3QiIHJvbGU9InN0YXR1cyIgaGlkZGVuPjwvZGl2PgoKPHNjcmlw' +
-    'dCBzcmM9Ii9hcHAuanM/dj02Ij48L3NjcmlwdD4KPC9ib2R5Pgo8L2h0bWw+Cg==', 'base64') },
+    'dCBzcmM9Ii9hcHAuanM/dj03Ij48L3NjcmlwdD4KPC9ib2R5Pgo8L2h0bWw+Cg==', 'base64') },
   '/style.css': { type: 'text/css; charset=utf-8', body: Buffer.from(
     'OnJvb3R7CiAgLS1ncmVlbjojMDA2YTRlOyAtLWdyZWVuLWRhcms6IzAwNGQzODsgLS1ncmVlbi1zb2Z0OiNlNmYyZWM7CiAgLS1y' +
     'ZWQ6I2Q5MmIyYjsgLS1yZWQtZGFyazojYjAxZjFmOyAtLWFtYmVyOiNiNzc5MWY7CiAgLS1iZzojZjRmN2Y1OyAtLWNhcmQ6I2Zm' +
@@ -4059,12 +4082,12 @@ const EMBEDDED_ASSETS = {
     'J3VzZSBzdHJpY3QnOwovKiDgpobgpqrgpqjgpr7gprAg4Ka44KeH4Kas4Ka+IHNlcnZpY2Ugd29ya2VyICh2NSkKICAgLSDgpqrg' +
     'pr7gpqTgpr4gKEhUTUwpOiDgpobgppfgp4cg4Kao4KeH4Kaf4KaT4Kav4Ka84Ka+4Kaw4KeN4KaVLCDgpqjgpr4g4Kaq4KeH4Kay' +
     '4KeHIOCmnOCmruCmviDgppXgpqrgpr8g4oCUIOCmqOCmpOCngeCmqCDgprjgpoLgprjgp43gppXgprDgpqMg4KaG4Kaf4KaV4KeH' +
-    'IOCmpeCmvuCmleCnhyDgpqjgpr7gpaQKICAgLSAvYXBwLmpzP3Y9NiwgL3N0eWxlLmNzcz92PTY6IOCmuOCmguCmuOCnjeCmleCm' +
+    'IOCmpeCmvuCmleCnhyDgpqjgpr7gpaQKICAgLSAvYXBwLmpzP3Y9NywgL3N0eWxlLmNzcz92PTc6IOCmuOCmguCmuOCnjeCmleCm' +
     'sOCmo+CmuOCmuSDgpqjgpr7gpq4sIOCmpOCmvuCmhyBjYWNoZS1maXJzdCDgpqjgpr/gprDgpr7gpqrgpqbgpaQKICAgLSAvYXBp' +
     'Lzog4KaV4KaW4Kao4KeLIGNhY2hlIOCmqOCmr+CmvCwg4Ka44Kas4Ka44Kau4Kav4Ka8IOCmuOCmsOCmvuCmuOCmsOCmvyDgprjg' +
     'pr7gprDgp43gpq3gpr7gprAg4Kal4KeH4KaV4KeH4KWkICovCmNvbnN0IENBQ0hFID0gJ2FwbmFyc2hlYmEtdjYnOwpjb25zdCBD' +
-    'T1JFID0gWycvJywgJy9hcHAuanM/dj02JywgJy9zdHlsZS5jc3M/dj02JywgJy9tYW5pZmVzdC53ZWJtYW5pZmVzdCcsICcvaW1n' +
-    'L2xvZ28ucG5nP3Y9NicsICcvaW1nL2hlcm8uanBnJywKICAnL2ltZy9jYXQtYWxsLmpwZycsICcvaW1nL2NhdC1tb2JpbGUuanBn' +
+    'T1JFID0gWycvJywgJy9hcHAuanM/dj03JywgJy9zdHlsZS5jc3M/dj03JywgJy9tYW5pZmVzdC53ZWJtYW5pZmVzdCcsICcvaW1n' +
+    'L2xvZ28ucG5nP3Y9NycsICcvaW1nL2hlcm8uanBnJywKICAnL2ltZy9jYXQtYWxsLmpwZycsICcvaW1nL2NhdC1tb2JpbGUuanBn' +
     'JywgJy9pbWcvY2F0LWVsZWN0cm9uaWNzLmpwZycsICcvaW1nL2NhdC1mdXJuaXR1cmUuanBnJywKICAnL2ltZy9jYXQtYmlrZS5q' +
     'cGcnLCAnL2ltZy9jYXQtY2xvdGhlcy5qcGcnLCAnL2ltZy9jYXQtYm9va3MuanBnJywgJy9pbWcvY2F0LW90aGVyLmpwZyddOwoK' +
     'c2VsZi5hZGRFdmVudExpc3RlbmVyKCdpbnN0YWxsJywgZXZlbnQgPT4gewogIGV2ZW50LndhaXRVbnRpbCgKICAgIGNhY2hlcy5v' +
@@ -4920,6 +4943,10 @@ function serveText(req, res, type, text, cacheSeconds) {
 }
 
 async function serveSitemap(req, res) {
+  if (!storageReady) { // DB down: still serve a valid sitemap with homepage
+    return serveText(req, res, 'application/xml; charset=utf-8',
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n<url><loc>${SITE_URL}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>\n</urlset>\n`, 300);
+  }
   const all = (await listSummaries()).filter(l => !['hidden', 'expired'].includes(effectiveStatus(l))).slice(0, 1000);
   const questions = (await listQuestions()).filter(q => q.status !== 'hidden').slice(0, 500);
   const urls = [`<url><loc>${SITE_URL}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`]
@@ -4945,6 +4972,10 @@ async function handleApi(req, res, url) {
     return sendJson(req, res, 200, { categories: CATEGORIES, conditions: CONDITIONS, districts: DISTRICTS,
       qaTopics: QA_TOPICS,
       types: Object.fromEntries(Object.entries(TYPES).map(([k, v]) => [k, { label: v.label, categories: v.categories }])) });
+  }
+
+  if (!storageReady) {
+    return sendJson(req, res, 503, { error: 'সার্ভার চালু হচ্ছে, একটু পরে আবার চেষ্টা করুন।' });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/admin/check') {
@@ -5287,7 +5318,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/healthz') {
-      return sendJson(req, res, 200, { ok: true, service: 'apnarsheba', time: new Date().toISOString() });
+      return sendJson(req, res, 200, { ok: true, service: 'apnarsheba', db: storageReady ? 'ready' : 'connecting', time: new Date().toISOString() });
     }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -5311,8 +5342,12 @@ const server = http.createServer(async (req, res) => {
 server.headersTimeout = 30000;
 server.requestTimeout = 60000;
 
-initStorage().then(() => server.listen(PORT, () => console.log(`আপনার সেবা চলছে: http://localhost:${PORT}`)))
-  .catch(err => { console.error('Storage init failed:', err); process.exit(1); });
+// Listen FIRST so Render always sees a live port (no 502), then connect
+// to Postgres in the background with retries.
+server.listen(PORT, () => console.log(`আপনার সেবা চলছে: http://localhost:${PORT}`));
+initStorage().catch(err => console.error('Storage init error:', err.message));
+process.on('unhandledRejection', err => console.error('Unhandled rejection:', err && err.message));
+process.on('uncaughtException', err => console.error('Uncaught exception:', err && err.message));
 
 process.on('SIGTERM', () => {
   server.close(() => process.exit(0));
