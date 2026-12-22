@@ -54,7 +54,7 @@ const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const DATA_FILE = path.join(__dirname, 'data', 'listings.json');
 const QA_FILE = path.join(__dirname, 'data', 'questions.json');
 const USERS_FILE = path.join(__dirname, 'data', 'users.json');
-const SITE_URL = 'https://puratonbazarbd.onrender.com';
+const SITE_URL = 'https://apnarsheba.com';
 
 const CATEGORIES = ['মোবাইল', 'ইলেকট্রনিক্স', 'ফার্নিচার', 'বাইক/গাড়ি', 'পোশাক', 'বই', 'অন্যান্য'];
 const CONDITIONS = ['প্রায় নতুন', 'ভালো', 'চলনসই', 'মেরামত দরকার'];
