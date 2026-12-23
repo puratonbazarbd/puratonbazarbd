@@ -6465,6 +6465,14 @@ const EMBEDDED_ASSETS = {
     'MWX0MTHRIkAlFwRCJKxERETFxaRYosWOwzUFV1XV5ieWf//Z', 'base64') }
 };
 // __EMBEDDED_END__
+// Google Analytics: add GA4 config to homepage (embedded HTML carries GTM snippet)
+{
+  const idx = EMBEDDED_ASSETS['/index.html'];
+  const html = idx.body.toString('utf8');
+  if (!html.includes("G-T8MZ7MEHX1")) {
+    idx.body = Buffer.from(html.replace("gtag('js', new Date());", "gtag('js', new Date());\n  gtag('config', 'G-T8MZ7MEHX1');"), 'utf8');
+  }
+}
 EMBEDDED_ASSETS['/'] = EMBEDDED_ASSETS['/index.html'];
 EMBEDDED_ASSETS['/favicon.ico'] = EMBEDDED_ASSETS['/img/logo.png'];
 for (const asset of Object.values(EMBEDDED_ASSETS)) {
@@ -7106,6 +7114,7 @@ function legalPage(title, bodyHtml) {
   window.dataLayer = window.dataLayer || [];
   function gtag(){dataLayer.push(arguments);}
   gtag('js', new Date());
+  gtag('config', 'G-T8MZ7MEHX1');
 </script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
